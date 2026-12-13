@@ -198,11 +198,14 @@ export function waveformPeaks(samples: Float32Array, buckets: number): Float32Ar
   const out = new Float32Array(buckets);
   if (samples.length === 0) return out;
   const step = samples.length / buckets;
+  // 长音频下每帧扫描全部样本会阻塞主线程，导致实时流播放出现爆音。
+  // 每个 bucket 最多采样 ~128 个点，峰值形状足够绘制。
+  const stride = Math.max(1, Math.floor(step / 128));
   for (let i = 0; i < buckets; i++) {
     const start = Math.floor(i * step);
     const end = Math.min(samples.length, Math.floor((i + 1) * step));
     let peak = 0;
-    for (let j = start; j < end; j++) {
+    for (let j = start; j < end; j += stride) {
       const v = Math.abs(samples[j]);
       if (v > peak) peak = v;
     }

@@ -4,6 +4,7 @@
  * 保证 UI 仍可预览；打包进 Tauri 后走真正的原生实现。
  */
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -21,9 +22,8 @@ export async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>)
 }
 
 export const native = {
-  /** 应用数据目录（~/Library/Application Support/com.voxstudio.app） */
+  /** 应用数据目录（~/Library/Application Support/com.voxstudio） */
   storagePath: () => safeInvoke<string>("storage_path"),
-  defaultServerBin: () => safeInvoke<string>("default_server_bin"),
 
   readJson: (name: string) => safeInvoke<string | null>("read_json", { name }),
   writeJson: (name: string, content: string) => safeInvoke<void>("write_json", { name, content }),
@@ -45,11 +45,15 @@ export const native = {
     safeInvoke<string | null>("export_audio", { defaultName, data: base64 }),
   revealInFinder: (path: string) => safeInvoke<void>("reveal_in_finder", { path }),
 
-  backendStatus: (baseUrl: string) =>
-    safeInvoke<{ online: boolean; managed: boolean; message: string }>("backend_status", { baseUrl }),
-  startBackend: (baseUrl: string, bin: string) =>
-    safeInvoke<{ online: boolean; managed: boolean; message: string }>("start_backend", { baseUrl, bin }),
-  stopBackend: () => safeInvoke<string>("stop_backend"),
+  /** 原生文件面板关闭后，把焦点还给主窗口，避免第一次点击被窗口激活吞掉 */
+  focusWindow: async (): Promise<void> => {
+    if (!inTauri()) return;
+    try {
+      await getCurrentWindow().setFocus();
+    } catch {
+      // 忽略焦点失败
+    }
+  },
 };
 
 // ── base64 工具 ──────────────────────────────────────────────

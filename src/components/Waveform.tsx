@@ -84,13 +84,9 @@ export function Waveform({ samples, progress, live, onSeek }: Props) {
     draw();
 
     if (!live) return;
-    let raf = 0;
-    const loop = () => {
-      draw();
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    // 实时生成时用 10fps 刷新即可；60fps 全量重采样会拖慢主线程并影响音频。
+    const id = window.setInterval(draw, 100);
+    return () => window.clearInterval(id);
   }, [samples, live, progress]);
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {

@@ -1,6 +1,5 @@
 /** 历史记录与设置的持久化。Tauri 下落在应用数据目录，浏览器中降级到 localStorage。 */
 import { native, inTauri, base64ToUint8Array, arrayBufferToBase64 } from "./native";
-import { DEFAULT_BASE_URL } from "./api";
 
 export interface HistoryItem {
   id: string;
@@ -16,11 +15,36 @@ export interface HistoryItem {
   seed?: number | null;
 }
 
+export interface EngineSettings {
+  mode: "embedded" | "external";
+  backend: "ane" | "mlx";
+  preferredPort: number;
+  autoStart: boolean;
+  lmMode: string;
+  lmPrefillChunkSize: number;
+  startupWarmupRepeats: number;
+  externalBaseUrl: string;
+  externalBin: string;
+}
+
+export interface ModelSettings {
+  id: string;
+  dir: string;
+  downloadEndpoint: string;
+}
+
 export interface Settings {
-  baseUrl: string;
-  serverBin: string;
+  schemaVersion: number;
+  onboarded: boolean;
+  engine: EngineSettings;
+  model: ModelSettings;
+
+  // 合成参数（保持扁平，兼容现有组件）
   cfgValue: number;
+  /** 完整生成（非流式）使用的推理步数 */
   inferenceTimesteps: number;
+  /** 流式生成使用的推理步数：更低 = 更快，避免播放端欠载 */
+  streamingSteps: number;
   maxLength: number;
   seed: number | null;
   normalize: boolean;
@@ -31,10 +55,29 @@ export interface Settings {
 }
 
 export const DEFAULT_SETTINGS: Settings = {
-  baseUrl: DEFAULT_BASE_URL,
-  serverBin: "/Users/kavin/.local/bin/voxcpmane2-server",
+  schemaVersion: 2,
+  onboarded: false,
+  engine: {
+    mode: "embedded",
+    backend: "ane",
+    preferredPort: 8000,
+    autoStart: true,
+    lmMode: "single-length",
+    lmPrefillChunkSize: 16,
+    startupWarmupRepeats: 5,
+    externalBaseUrl: "http://127.0.0.1:8000",
+    externalBin: "",
+  },
+  model: {
+    id: "voxcpm2-ane",
+    dir: "",
+    downloadEndpoint: "https://hf-mirror.com",
+  },
   cfgValue: 2.0,
   inferenceTimesteps: 10,
+  // 实测流式 10 步在 MLX 8-bit 上约 0.92× 实时，播放会持续欠载；
+  // 6 步约 1.2× 实时，可以基本跑满。
+  streamingSteps: 6,
   maxLength: 2048,
   seed: null,
   normalize: false,
@@ -61,23 +104,42 @@ function lsSet(key: string, val: string) {
   }
 }
 
+function mergeSettings(raw: Partial<Settings> & Record<string, unknown>): Settings {
+  const engine = (raw.engine ?? {}) as Partial<EngineSettings>;
+  const model = (raw.model ?? {}) as Partial<ModelSettings>;
+
+  // v1 -> v2: flat baseUrl / serverBin
+  const legacyBaseUrl = typeof raw.baseUrl === "string" ? raw.baseUrl : undefined;
+  const legacyBin = typeof raw.serverBin === "string" ? raw.serverBin : undefined;
+
+  return {
+    ...DEFAULT_SETTINGS,
+    ...raw,
+    schemaVersion: 2,
+    engine: {
+      ...DEFAULT_SETTINGS.engine,
+      ...engine,
+      externalBaseUrl: engine.externalBaseUrl ?? legacyBaseUrl ?? DEFAULT_SETTINGS.engine.externalBaseUrl,
+      externalBin: engine.externalBin ?? legacyBin ?? "",
+    },
+    model: { ...DEFAULT_SETTINGS.model, ...model },
+  };
+}
+
 export async function loadSettings(): Promise<Settings> {
   if (inTauri()) {
     const raw = await native.readJson("settings.json");
     if (raw) {
       try {
-        return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+        return mergeSettings(JSON.parse(raw) as Partial<Settings>);
       } catch {
         // 文件损坏则回退默认值
       }
     }
-    // 首次运行：把探测到的默认可执行文件路径写进去
-    const bin = await native.defaultServerBin();
-    if (bin) return { ...DEFAULT_SETTINGS, serverBin: bin };
     return { ...DEFAULT_SETTINGS };
   }
   const raw = lsGet("voxstudio.settings");
-  return raw ? { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) } : { ...DEFAULT_SETTINGS };
+  return raw ? mergeSettings(JSON.parse(raw) as Partial<Settings>) : { ...DEFAULT_SETTINGS };
 }
 
 export async function saveSettings(s: Settings): Promise<void> {

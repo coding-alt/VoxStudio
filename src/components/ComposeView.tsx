@@ -1,7 +1,8 @@
-import type { Settings } from "../lib/store";
+import { useEffect, useRef } from "react";
+import type { HistoryItem, Settings } from "../lib/store";
 import type { VoicePlayer } from "../lib/audio";
 import { Player } from "./Player";
-import { IconWave, IconPlus, IconStop } from "./Icons";
+import { IconWave, IconPlus, IconStop, IconPlay, IconDownload } from "./Icons";
 
 export interface VoiceMetaInfo {
   label: string;
@@ -11,6 +12,9 @@ export interface VoiceMetaInfo {
 
 /** 把后端的音色标识本地化：af_bella → Bella（美音·女声） */
 export function voiceMeta(name: string): VoiceMetaInfo {
+  if (!name || name === "default") {
+    return { label: "MLX 零样本", display: "默认音色", color: "#5856d6" };
+  }
   const prefix = name.slice(0, 3).toLowerCase();
   const table: Record<string, { label: string; color: string }> = {
     af_: { label: "美音 · 女声", color: "#af52de" },
@@ -69,7 +73,7 @@ interface Props {
   settings: Settings;
   onSettingsChange: (patch: Partial<Settings>) => void;
   generating: boolean;
-  onGenerate: () => void;
+  onGenerate: (text: string) => void;
   onCancel: () => void;
   player: VoicePlayer;
   samples: Float32Array | null;
@@ -77,8 +81,13 @@ interface Props {
   volume: number;
   onVolumeChange: (v: number) => void;
   onSeek: (sec: number) => void;
-  onServerPlay: () => void;
   onOpenVoices: () => void;
+  recent: HistoryItem[];
+  onPlayRecent: (item: HistoryItem) => void;
+  onDownloadRecent: (item: HistoryItem) => void;
+  onOpenHistory: () => void;
+  canDownload: boolean;
+  onDownload: () => void;
 }
 
 const SOFT_LIMIT = 500;
@@ -98,12 +107,29 @@ export function ComposeView({
   volume,
   onVolumeChange,
   onSeek,
-  onServerPlay,
   onOpenVoices,
+  recent,
+  onPlayRecent,
+  onDownloadRecent,
+  onOpenHistory,
+  canDownload,
+  onDownload,
 }: Props) {
   const chars = [...text].length;
   const over = chars > SOFT_LIMIT;
   const meta = voiceMeta(voice);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !generating && text.trim()) {
+        e.preventDefault();
+        onGenerate(textareaRef.current?.value ?? text);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [generating, text, onGenerate]);
 
   return (
     <div className="compose-grid">
@@ -115,6 +141,8 @@ export function ComposeView({
           </div>
           <textarea
             className="textarea"
+            aria-label="合成文本"
+            ref={textareaRef}
             value={text}
             placeholder="输入想要朗读的文本……&#10;&#10;可以配合「语气控制」使用，例如让数字、英文读得更自然。"
             onChange={(e) => onTextChange(e.target.value)}
@@ -138,7 +166,6 @@ export function ComposeView({
           volume={volume}
           onVolumeChange={onVolumeChange}
           onSeek={onSeek}
-          onServerPlay={onServerPlay}
         />
 
         <div style={{ display: "flex", gap: 9, alignItems: "center" }}>
@@ -148,23 +175,76 @@ export function ComposeView({
               停止生成
             </button>
           ) : (
-            <button className="btn btn-primary btn-large" onClick={onGenerate} disabled={!text.trim()}>
+            <button className="btn btn-primary btn-large" onClick={() => onGenerate(textareaRef.current?.value ?? text)}>
               生成语音
             </button>
           )}
-          {generating && (
+          {generating ? (
             <span className="text-sm" style={{ display: "flex", alignItems: "center", gap: 7 }}>
               <span className="spinner" />
-              正在合成，{settings.streamingMode ? "边生成边播放" : "请稍候"}…
+              正在合成，
+              {settings.streamingMode
+                ? `边生成边播放 · ${settings.streamingSteps} 步`
+                : "请稍候"}
+              …
             </span>
+          ) : null}
+          {!generating && canDownload && (
+            <button className="btn btn-secondary btn-large" onClick={onDownload}>
+              <IconDownload size={14} />
+              下载
+            </button>
           )}
         </div>
+
+        {recent.length > 0 && (
+          <div className="recent-block">
+            <div className="recent-head">
+              <span>最近生成</span>
+              <button className="link-btn" onClick={onOpenHistory}>查看全部</button>
+            </div>
+            <div className="recent-list">
+              {recent.slice(0, 3).map((item) => {
+                const m = voiceMeta(item.voice);
+                return (
+                  <div className="recent-item" key={item.id}>
+                    <button
+                      className="recent-main-btn"
+                      onClick={() => onPlayRecent(item)}
+                      title="播放"
+                    >
+                      <span className="recent-avatar" style={{ background: m.color }}>
+                        {m.display.charAt(0).toUpperCase()}
+                      </span>
+                      <span className="recent-main">
+                        <span className="recent-text">{item.text}</span>
+                        <span className="recent-meta">{m.display} · {item.duration.toFixed(1)} 秒</span>
+                      </span>
+                    </button>
+                    <span className="recent-actions">
+                      <button className="recent-icon-btn" onClick={() => onPlayRecent(item)} title="播放">
+                        <IconPlay size={12} />
+                      </button>
+                      <button
+                        className="recent-icon-btn"
+                        onClick={() => onDownloadRecent(item)}
+                        title="下载"
+                      >
+                        <IconDownload size={12} />
+                      </button>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
-      <div>
+      <div className="compose-side">
         <div className="card">
-          <div className="card-title">当前音色</div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="card-title" style={{ marginBottom: 10 }}>当前音色</div>
+          <div className="voice-current-row">
             <div
               className="voice-avatar"
               style={{ background: meta.color, width: 36, height: 36, fontSize: 14 }}
@@ -175,14 +255,13 @@ export function ComposeView({
               <div className="voice-name">{meta.display}</div>
               <div className="voice-tag">{meta.label}</div>
             </div>
+            <button
+              className="btn btn-secondary voice-switch-btn"
+              onClick={onOpenVoices}
+            >
+              切换音色
+            </button>
           </div>
-          <button
-            className="btn btn-secondary"
-            style={{ width: "100%", marginTop: 12 }}
-            onClick={onOpenVoices}
-          >
-            切换音色
-          </button>
         </div>
 
         <div className="card">
@@ -194,7 +273,7 @@ export function ComposeView({
             onChange={(e) => onSettingsChange({ controlInstruction: e.target.value })}
           />
           <div className="param-hint">
-            自然语言描述希望的表达方式，留空则由模型自行判断。
+            描述希望的语气风格，留空由模型判断。
           </div>
         </div>
 
@@ -209,30 +288,30 @@ export function ComposeView({
             step={0.1}
             onChange={(v) => onSettingsChange({ cfgValue: v })}
             format={(v) => v.toFixed(1)}
-            hint="值越高越贴近参考音色的特质，过高可能导致发音不稳。默认 2.0。"
+            hint="越高越贴近参考音色；过高可能发音不稳。"
           />
 
           <ParamSlider
-            label="推理步数"
+            label="推理步数（完整生成）"
             value={settings.inferenceTimesteps}
             min={4}
             max={30}
             step={1}
             onChange={(v) => onSettingsChange({ inferenceTimesteps: v })}
             format={(v) => `${v} 步`}
-            hint="步数越多音质越细腻，但耗时更长。默认 10。"
+            hint="关闭流式生成时使用；步数越多越细腻、越慢。"
           />
 
           <div className="param-row">
             <div className="param-head">
               <span className="param-name">随机种子</span>
-              <span className="param-value">{settings.seed === null ? "随机" : settings.seed}</span>
+              <span className="param-value">{settings.seed === null ? "稳定默认" : settings.seed}</span>
             </div>
             <div style={{ display: "flex", gap: 7 }}>
               <input
                 className="input"
                 type="number"
-                placeholder="留空则每次随机"
+                placeholder="留空使用稳定默认种子"
                 value={settings.seed ?? ""}
                 onChange={(e) =>
                   onSettingsChange({ seed: e.target.value === "" ? null : Number(e.target.value) })
@@ -247,7 +326,7 @@ export function ComposeView({
                 <IconPlus size={14} />
               </button>
             </div>
-            <div className="param-hint">固定种子可复现同一段语音，便于对比参数效果。</div>
+            <div className="param-hint">留空为稳定默认；填入种子可复现。</div>
           </div>
 
           <div className="divider" />
@@ -262,6 +341,8 @@ export function ComposeView({
             <button
               className={`switch ${settings.normalize ? "on" : ""}`}
               onClick={() => onSettingsChange({ normalize: !settings.normalize })}
+              role="switch"
+              aria-checked={settings.normalize}
               aria-label="文本归一化"
             />
           </div>
@@ -276,9 +357,24 @@ export function ComposeView({
             <button
               className={`switch ${settings.streamingMode ? "on" : ""}`}
               onClick={() => onSettingsChange({ streamingMode: !settings.streamingMode })}
+              role="switch"
+              aria-checked={settings.streamingMode}
               aria-label="流式生成"
             />
           </div>
+
+          {settings.streamingMode && (
+            <ParamSlider
+              label="流式步数"
+              value={settings.streamingSteps}
+              min={4}
+              max={12}
+              step={1}
+              onChange={(v) => onSettingsChange({ streamingSteps: v })}
+              format={(v) => `${v} 步`}
+              hint="流式播放专用；6 步可跑满实时。"
+            />
+          )}
         </div>
       </div>
     </div>

@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 2,
+  "models": [
+    {
+      "id": "voxcpm2-ane",
+      "engine": "ane",
+      "name": "VoxCPM2 ANE",
+      "description": "CoreML / Apple Neural Engine，预置 28 个音色，兼容 macOS 13。",
+      "repoId": "seba/VoxCPM2ANE-Preview",
+      "revision": "def350ecae1aa3e4028970a5eae8faa7b3800d40",
+      "totalBytes": 3692159456,
+      "fileCount": 215,
+      "minMacos": "13.0",
+      "minMemoryGb": 8,
+      "recommendedMemoryGb": 16,
+      "defaultVoice": "af_bella",
+      "benchmark": {
+        "device": "Apple M4 / 16 GB",
+        "loadSeconds": 47,
+        "rtf10": 0.66,
+        "rtf7": 0.57,
+        "note": "ANE 预热后的实测 RTF，越低越快"
+      },
+      "capabilities": {
+        "presetVoices": true,
+        "streaming": true,
+        "voiceDesign": true,
+        "playback": true
+      },
+      "requiredPaths": [
+        "config.json",
+        "embed_tokens.npy",
+        "caches",
+        "base_lm_multifunction.mlmodelc",
+        "residual_lm_fused_multifunction.mlmodelc",
+        "feat_encoder.mlmodelc",
+        "locdit_p4_c4.mlmodelc",
+        "audio_vae_encoder.mlmodelc",
+        "audio_vae_decoder_lf4.mlmodelc",
+        "projections.mlmodelc",
+        "fsq_s4.mlmodelc"
+      ],
+      "launch": {
+        "lmMode": "single-length",
+        "lmPrefillChunkSize": 16,
+        "startupWarmupRepeats": 5
+      },
+      "download": {
+        "maxWorkers": 4,
+        "defaultEndpoint": "https://hf-mirror.com"
+      }
+    },
+    {
+      "id": "voxcpm2-mlx-8bit",
+      "engine": "mlx",
+      "name": "VoxCPM2 MLX 8-bit",
+      "description": "MLX / Metal GPU，启动快、体积小，支持自定义克隆与声音设计；需要 macOS 14+。",
+      "repoId": "mlx-community/VoxCPM2-8bit",
+      "revision": "d52725898a0675703f7f9ddc5a4d1a3cdbb99032",
+      "totalBytes": 3226617581,
+      "fileCount": 9,
+      "minMacos": "14.0",
+      "minMemoryGb": 12,
+      "recommendedMemoryGb": 16,
+      "defaultVoice": "default",
+      "benchmark": {
+        "device": "Apple M4 / 16 GB",
+        "loadSeconds": 4.5,
+        "rtf10": 0.87,
+        "rtf7": 0.66,
+        "note": "MLX 8-bit 实测；启动快，首次克隆需要 warmup"
+      },
+      "capabilities": {
+        "presetVoices": false,
+        "streaming": true,
+        "voiceDesign": true,
+        "playback": true
+      },
+      "requiredPaths": [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json"
+      ],
+      "launch": {
+        "warmup": true
+      },
+      "download": {
+        "maxWorkers": 4,
+        "defaultEndpoint": "https://hf-mirror.com"
+      }
+    },
+    {
+      "id": "voxcpm2-mlx-4bit",
+      "engine": "mlx",
+      "name": "VoxCPM2 MLX 4-bit",
+      "description": "MLX / Metal GPU，体积最小（约 2.3 GB），适合内存紧张的机器；需要 macOS 14+。",
+      "repoId": "mlx-community/VoxCPM2-4bit",
+      "revision": "dc9e5c187858da5f4a13dc4c247e297339216381",
+      "totalBytes": 2302044598,
+      "fileCount": 9,
+      "minMacos": "14.0",
+      "minMemoryGb": 8,
+      "recommendedMemoryGb": 16,
+      "defaultVoice": "default",
+      "benchmark": {
+        "device": "Apple M4 / 16 GB",
+        "loadSeconds": 4.5,
+        "rtf10": null,
+        "rtf7": null,
+        "note": "体积最小，适合 8–12 GB 内存；速度略低于 ANE"
+      },
+      "capabilities": {
+        "presetVoices": false,
+        "streaming": true,
+        "voiceDesign": true,
+        "playback": true
+      },
+      "requiredPaths": [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json"
+      ],
+      "launch": {
+        "warmup": true
+      },
+      "download": {
+        "maxWorkers": 4,
+        "defaultEndpoint": "https://hf-mirror.com"
+      }
+    }
+  ]
+}

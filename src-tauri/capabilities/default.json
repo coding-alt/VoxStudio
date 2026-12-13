@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "VoxStudio 运行所需的基础权限",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:app:default",
@@ -20,10 +22,6 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "dialog:allow-message",
-    "dialog:allow-ask",
-    "opener:default",
-    "opener:allow-reveal-item-in-dir",
-    "opener:allow-open-path",
-    "os:default"
+    "dialog:allow-ask"
   ]
 }

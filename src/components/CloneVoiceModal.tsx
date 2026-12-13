@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { native, arrayBufferToBase64 } from "../lib/native";
 import { encodeWav, resample } from "../lib/wav";
 import { IconMic, IconStop, IconPlay, IconFolder, IconCheck, IconAlert } from "./Icons";
@@ -22,6 +22,12 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
   const [refPath, setRefPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitGuard = useRef(false);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const promptRef = useRef<HTMLInputElement>(null);
+  const modalRef = useRef<HTMLDivElement>(null);
+  const busyRef = useRef(busy);
+  const titleId = useId();
 
   const [recording, setRecording] = useState(false);
   const [recordSecs, setRecordSecs] = useState(0);
@@ -41,8 +47,58 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    if (!open) reset();
+    busyRef.current = busy;
+  }, [busy]);
+
+  useEffect(() => {
+    if (!open) {
+      reset();
+      return;
+    }
+
+    void native.focusWindow();
+    const previousFocus = document.activeElement as HTMLElement | null;
+    // 等弹窗挂载并完成入场动画后再接管焦点
+    const focusTimer = window.setTimeout(() => modalRef.current?.focus(), 30);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (!busyRef.current) {
+          e.preventDefault();
+          onClose();
+        }
+        return;
+      }
+      if (e.key !== "Tab" || !modalRef.current) return;
+
+      const focusables = Array.from(
+        modalRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+
+      if (!modalRef.current.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && (active === first || active === modalRef.current)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
     return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener("keydown", onKeyDown);
+      previousFocus?.focus?.();
       if (recRef.current) stopRecorder();
       if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     };
@@ -80,11 +136,12 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
       setRefPath(dest);
       if (!name) {
         const base = src.split("/").pop()?.replace(/\.[^.]+$/, "") ?? "";
-        setName(sanitizeName(base).slice(0, 24));
+        setName(sanitizeName(base).slice(0, 24) || "我的音色");
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      await native.focusWindow();
       setBusy(false);
     }
   }
@@ -212,18 +269,52 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
   const nameTooLong = name.length > 40;
   const nameHasSpace = name.length > 0 && name !== name.trim();
   const nameTaken = existingNames.includes(name);
-  const canSubmit = refPath !== "" && name.length > 0 && !nameInvalid && !nameTaken && !busy;
 
   async function submit() {
-    if (!canSubmit) return;
+    if (submitGuard.current) return;
+
+    // 直接读 DOM 当前值：输入法组合期间 React state 可能尚未落地，
+    // 第一次点击不能被旧的校验状态挡住。
+    const rawName = nameRef.current?.value ?? name;
+    const currentPrompt = promptRef.current?.value ?? promptText;
+    if (!refPath) {
+      setError("请先选择或录制参考音频");
+      return;
+    }
+    if (!rawName) {
+      setError("请输入音色名称");
+      return;
+    }
+    if (ILLEGAL_NAME.test(rawName) || rawName.length > 40 || rawName !== rawName.trim()) {
+      setError(
+        rawName.length > 40
+          ? "名称不能超过 40 个字符"
+          : rawName !== rawName.trim()
+            ? "名称首尾不能包含空格"
+            : "名称不能包含 / \\ : * ? \" < > | 等字符",
+      );
+      return;
+    }
+    if (existingNames.includes(rawName)) {
+      setError("该名称已存在");
+      return;
+    }
+
+    submitGuard.current = true;
     setBusy(true);
     setError(null);
     try {
-      await onCreate({ name, referencePath: refPath, promptText: promptText.trim() });
+      await onCreate({
+        name: rawName,
+        referencePath: refPath,
+        promptText: currentPrompt.trim(),
+      });
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
+    } finally {
+      submitGuard.current = false;
     }
   }
 
@@ -231,17 +322,35 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
 
   return (
     <div className="overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">创建克隆音色</div>
+      <div
+        className="modal"
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-title" id={titleId}>创建克隆音色</div>
         <div className="modal-desc">
           用一段清晰的人声样本创建专属音色。样本建议 3–10 秒、单一说话人、无背景音乐。
         </div>
 
-        <div className="segmented" style={{ marginBottom: 15 }}>
-          <button className={mode === "file" ? "active" : ""} onClick={() => setMode("file")}>
+        <div className="segmented" role="radiogroup" aria-label="音频来源" style={{ marginBottom: 15 }}>
+          <button
+            className={mode === "file" ? "active" : ""}
+            role="radio"
+            aria-checked={mode === "file"}
+            onClick={() => setMode("file")}
+          >
             选择音频文件
           </button>
-          <button className={mode === "record" ? "active" : ""} onClick={() => setMode("record")}>
+          <button
+            className={mode === "record" ? "active" : ""}
+            role="radio"
+            aria-checked={mode === "record"}
+            onClick={() => setMode("record")}
+          >
             麦克风录制
           </button>
         </div>
@@ -324,6 +433,7 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
         <div className="form-row" style={{ marginTop: 14 }}>
           <label className="field-label">音色名称</label>
           <input
+            ref={nameRef}
             className="input"
             value={name}
             placeholder="例如 我的声音"
@@ -349,6 +459,7 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
         <div className="form-row">
           <label className="field-label">参考文本（可选）</label>
           <input
+            ref={promptRef}
             className="input"
             value={promptText}
             placeholder="样本里说的这句话，填写后克隆更准"
@@ -367,7 +478,7 @@ export function CloneVoiceModal({ open, onClose, onCreate, existingNames }: Prop
           <button className="btn btn-secondary" onClick={onClose} disabled={busy}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={!canSubmit}>
+          <button className="btn btn-primary" onClick={submit} disabled={busy}>
             {busy ? <span className="spinner" /> : <IconCheck size={14} />}
             创建音色
           </button>

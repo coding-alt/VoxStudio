@@ -5,13 +5,22 @@ import {
   createVoice,
   deleteVoice,
   fetchVoices,
-  playbackSpeech,
+  fetchVoicePreview,
+  generateVoicePreview,
   streamSpeech,
   type SpeechParams,
   type VoicesInfo,
 } from "./lib/api";
 import { VoicePlayer } from "./lib/audio";
-import { native, arrayBufferToBase64 } from "./lib/native";
+import { native, arrayBufferToBase64, inTauri } from "./lib/native";
+import { engine, type EngineStatus, type SystemInfo } from "./lib/engine";
+import {
+  modelApi,
+  withFallbackSpeed,
+  type DownloadSnapshot,
+  type ModelSpec,
+  type ModelStatus,
+} from "./lib/model";
 import { pcm16ToFloat32, parseWav, encodeWav } from "./lib/wav";
 import {
   DEFAULT_SETTINGS,
@@ -27,18 +36,20 @@ import {
   type HistoryItem,
   type Settings,
 } from "./lib/store";
-import { ComposeView } from "./components/ComposeView";
+import { ComposeView, voiceMeta } from "./components/ComposeView";
 import { VoiceLibrary } from "./components/VoiceLibrary";
 import { HistoryView } from "./components/HistoryView";
 import { SettingsView } from "./components/SettingsView";
 import { CloneVoiceModal } from "./components/CloneVoiceModal";
+import { Onboarding } from "./components/Onboarding";
+import { NowPlayingBar } from "./components/NowPlayingBar";
+import { BootOverlay } from "./components/BootOverlay";
 import {
   IconWave,
   IconVoice,
   IconClock,
   IconGear,
   IconAlert,
-  IconDownload,
   IconCheck,
 } from "./components/Icons";
 
@@ -54,6 +65,8 @@ const NAV: { key: View; label: string; Icon: typeof IconWave }[] = [
   { key: "settings", label: "设置", Icon: IconGear },
 ];
 
+
+
 interface ServerState {
   online: boolean;
   managed: boolean;
@@ -68,9 +81,18 @@ export default function App() {
   const [voices, setVoices] = useState<VoicesInfo | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [server, setServer] = useState<ServerState | null>(null);
-  const [serverBusy, setServerBusy] = useState(false);
-  // 区分「正在启动」和「正在停止」：两者耗时差异很大（启动可能要等模型加载）
-  const [serverAction, setServerAction] = useState<"start" | "stop" | null>(null);
+  const [engineBusy, setEngineBusy] = useState(false);
+  const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
+  const [runtimeBaseUrl, setRuntimeBaseUrl] = useState<string>("http://127.0.0.1:8000");
+
+  const [models, setModels] = useState<ModelSpec[]>([]);
+  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [modelStatus, setModelStatus] = useState<ModelStatus | null>(null);
+  const [download, setDownload] = useState<DownloadSnapshot | null>(null);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const progressRef = useRef<{ bytes: number; time: number }>({ bytes: 0, time: 0 });
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   const [text, setText] = useState(DEFAULT_TEXT);
   const [generating, setGenerating] = useState(false);
@@ -83,6 +105,9 @@ export default function App() {
   const [cloneOpen, setCloneOpen] = useState(false);
   const [previewing, setPreviewing] = useState<string | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
+  const [hasCurrentAudio, setHasCurrentAudio] = useState(false);
+  const [playerPaused, setPlayerPaused] = useState(false);
+  const [nowPlaying, setNowPlaying] = useState<{ title: string; subtitle: string } | null>(null);
 
   const playerRef = useRef<VoicePlayer | null>(null);
   if (!playerRef.current) playerRef.current = new VoicePlayer();
@@ -117,28 +142,131 @@ export default function App() {
 
   useEffect(() => () => player.dispose(), [player]);
 
-  // ── 后端状态与音色列表 ───────────────────────────────────
-  const refreshServer = useCallback(async () => {
-    const st = await native.backendStatus(settings.baseUrl);
-    setServer(st);
-    return st;
-  }, [settings.baseUrl]);
+  useEffect(() => {
+    player.onEnded = () => {
+      setPlayingId(null);
+      setNowPlaying(null);
+    };
+    return () => {
+      player.onEnded = undefined;
+    };
+  }, [player]);
+
+  useEffect(() => {
+    if (!playingId) return;
+    const id = window.setInterval(() => setPlayerPaused(player.isPaused), 150);
+    return () => window.clearInterval(id);
+  }, [playingId, player]);
+
+  // ── 引擎 / 模型 / 音色 ───────────────────────────────────
+  const applyEngineStatus = useCallback((st: EngineStatus) => {
+    setEngineStatus(st);
+    if (st.baseUrl) setRuntimeBaseUrl(st.baseUrl);
+    setServer({
+      online: st.state === "ready" || st.state === "external",
+      managed: st.managed,
+      message: st.message,
+    });
+    setEngineBusy(st.state === "starting" || st.state === "loading");
+    if (st.state === "error") setError(st.message);
+  }, []);
+
+  const refreshModel = useCallback(async () => {
+    if (!inTauri()) return;
+    const cur = settingsRef.current;
+    try {
+      const st = await modelApi.status(cur.model.id, cur.model.dir || undefined);
+      setModelStatus(st);
+      return st;
+    } catch {
+      // 模型信息读取失败时保持上一次状态
+      return null;
+    }
+  }, []);
 
   const refreshVoices = useCallback(async () => {
     try {
-      const v = await fetchVoices(settings.baseUrl);
+      const v = await fetchVoices(runtimeBaseUrl);
       setVoices(v);
     } catch {
       // 服务离线时保持上一次的列表
     }
-  }, [settings.baseUrl]);
+  }, [runtimeBaseUrl]);
+
+  useEffect(() => {
+    if (!settingsReady || !inTauri()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    let timer = 0;
+
+    void (async () => {
+      try {
+        unlisteners.push(
+          await engine.onStatus((st) => {
+            if (disposed) return;
+            applyEngineStatus(st);
+            if (st.state === "need_model" && !settingsRef.current.onboarded) setSetupOpen(true);
+          }),
+        );
+        unlisteners.push(
+          await modelApi.onProgress((p) => {
+            if (!disposed) setDownload(withFallbackSpeed(p, progressRef.current));
+          }),
+        );
+        unlisteners.push(
+          await modelApi.onDone(() => {
+            if (disposed) return;
+            setDownload(null);
+            void refreshModel();
+            showToast("模型下载完成");
+          }),
+        );
+        unlisteners.push(
+          await modelApi.onError((p) => {
+            if (!disposed) setError(p.message);
+          }),
+        );
+        unlisteners.push(
+          await engine.onLog(() => {
+            // 日志通过设置页按需读取，这里不刷 UI
+          }),
+        );
+
+        const [specs, sys] = await Promise.all([
+          modelApi.list().catch(() => [] as ModelSpec[]),
+          engine.systemInfo().catch(() => null),
+        ]);
+        if (disposed) return;
+        setModels(specs);
+        if (sys) setSystemInfo(sys);
+
+        const st = await engine.bootstrap();
+        if (disposed) return;
+        applyEngineStatus(st);
+        if (st.state === "need_model" && !settingsRef.current.onboarded) setSetupOpen(true);
+        await refreshModel();
+        timer = window.setInterval(() => {
+          void engine
+            .status()
+            .then((s) => !disposed && applyEngineStatus(s))
+            .catch(() => {});
+        }, 5000);
+      } catch (e) {
+        if (!disposed) setError(String(e));
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unlisteners.forEach((u) => u());
+      if (timer) window.clearInterval(timer);
+    };
+  }, [settingsReady, applyEngineStatus, refreshModel, showToast]);
 
   useEffect(() => {
     if (!settingsReady) return;
-    void refreshServer();
-    const id = window.setInterval(() => void refreshServer(), 5000);
-    return () => window.clearInterval(id);
-  }, [settingsReady, refreshServer]);
+    void refreshModel();
+  }, [settingsReady, settings.model.id, settings.model.dir, refreshModel]);
 
   useEffect(() => {
     if (!server?.online) return;
@@ -157,52 +285,167 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [generating, player]);
 
-  // ── 服务启停 ─────────────────────────────────────────────
+  // ── 引擎 / 模型操作 ─────────────────────────────────────
   async function handleStartServer() {
-    setServerBusy(true);
-    setServerAction("start");
+    setEngineBusy(true);
     setError(null);
     try {
-      const st = await native.startBackend(settings.baseUrl, settings.serverBin);
-      if (st) {
-        setServer(st);
-        if (st.online) {
-          showToast("服务已启动");
-          await refreshVoices();
-        } else {
-          setError(st.message);
-        }
-      }
+      const st = await engine.start({
+        backend: settings.engine.backend,
+        modelDir: settings.model.dir || undefined,
+      });
+      applyEngineStatus(st);
+      if (st.state === "need_model") setSetupOpen(true);
+      if (st.state === "ready") showToast("语音引擎已启动");
+      if (st.state === "error") setError(st.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setServerBusy(false);
-      setServerAction(null);
+      setEngineBusy(false);
     }
   }
 
   async function handleStopServer() {
-    setServerBusy(true);
-    setServerAction("stop");
+    setEngineBusy(true);
     try {
-      const msg = await native.stopBackend();
-      showToast(msg ?? "已停止");
-      await refreshServer();
+      const st = await engine.stop();
+      applyEngineStatus(st);
+      showToast("语音引擎已停止");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setServerBusy(false);
-      setServerAction(null);
+      setEngineBusy(false);
     }
+  }
+
+  async function handleChooseModelDir() {
+    if (!inTauri()) return;
+    const p = await modelApi.chooseDir();
+    if (!p) return;
+    patchSettings({ model: { ...settings.model, dir: p } });
+    showToast("模型目录已更新");
+    void refreshModel();
+  }
+
+  async function handleSelectModel(id: string) {
+    if (!inTauri()) return;
+    const spec = models.find((m) => m.id === id);
+    if (!spec) return;
+    setError(null);
+    const backend = spec.engine === "mlx" ? "mlx" : "ane";
+    try {
+      if (engineStatus && engineStatus.state !== "stopped") {
+        applyEngineStatus(await engine.stop());
+      }
+      const st = await modelApi.status(id);
+      const next: Settings = {
+        ...settings,
+        engine: { ...settings.engine, backend },
+        model: { ...settings.model, id, dir: st.dir },
+        lastVoice: spec.defaultVoice || "af_bella",
+      };
+      // Save immediately: bootstrap reads settings.json on the Rust side.
+      setSettings(next);
+      await saveSettings(next);
+      setModelStatus(st);
+
+      const boot = await engine.bootstrap();
+      applyEngineStatus(boot);
+      if (boot.state === "need_model") {
+        showToast("该模型尚未安装，请下载后再启动");
+      } else if (boot.state === "error") {
+        setError(boot.message);
+      } else {
+        showToast(`已切换到「${spec.name}」`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleStartDownload() {
+    if (!inTauri()) return;
+    setError(null);
+    try {
+      const snap = await modelApi.startDownload(
+        settings.model.id,
+        settings.model.dir || undefined,
+        settings.model.downloadEndpoint,
+      );
+      setDownload(snap);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleCancelDownload() {
+    try {
+      await modelApi.cancelDownload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleVerifyModel() {
+    if (!inTauri()) return;
+    try {
+      const st = await modelApi.verify(settings.model.id, settings.model.dir || undefined);
+      setModelStatus(st);
+      showToast(st.valid ? "模型校验通过" : "模型文件不完整");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleDeleteModel() {
+    if (!inTauri()) return;
+    if (!window.confirm("确定删除已下载的模型？自定义克隆音色不会被删除。")) return;
+    try {
+      if (server?.online) await engine.stop();
+      const st = await modelApi.remove(settings.model.id, settings.model.dir || undefined);
+      setModelStatus(st);
+      showToast("模型已删除");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function handleOnboardingComplete(patch: {
+    modelId: string;
+    dir: string;
+    backend: "ane" | "mlx";
+    voice: string;
+  }) {
+    const next: Settings = {
+      ...settings,
+      onboarded: true,
+      engine: { ...settings.engine, backend: patch.backend },
+      model: { ...settings.model, id: patch.modelId, dir: patch.dir },
+      lastVoice: patch.voice,
+    };
+    setSettings(next);
+    void saveSettings(next);
+    setSetupOpen(false);
+    void refreshModel();
+    showToast("语音引擎已就绪");
+  }
+
+  function handleOnboardingSkip() {
+    const next: Settings = { ...settings, onboarded: true };
+    setSettings(next);
+    void saveSettings(next);
+    setSetupOpen(false);
   }
 
   // ── 生成 ─────────────────────────────────────────────────
   const buildParams = useCallback(
-    (input: string, voice: string): SpeechParams => ({
+    (input: string, voice: string, streaming: boolean): SpeechParams => ({
       input,
       voice,
       cfg_value: settings.cfgValue,
-      inference_timesteps: settings.inferenceTimesteps,
+      // 流式播放时用更低的步数，避免生成速度跌破实时导致播放欠载；
+      // 完整生成仍使用用户设置的步数。
+      inference_timesteps: streaming ? settings.streamingSteps : settings.inferenceTimesteps,
       max_length: settings.maxLength,
       seed: settings.seed,
       normalize: settings.normalize,
@@ -214,18 +457,29 @@ export default function App() {
   const runGenerate = useCallback(
     async (opts: { input: string; voice: string; saveHistoryEntry: boolean }) => {
       if (generating) return;
+      if (!opts.input.trim()) {
+        setError("请输入要合成的文本");
+        return;
+      }
       if (!server?.online) {
-        setError("后端服务未连接，请先到「设置」中启动服务。");
+        if (engineStatus?.state === "need_model") {
+          setSetupOpen(true);
+          return;
+        }
+        setError("语音引擎未连接，请先到「设置」中启动。");
         setView("settings");
         return;
       }
 
       setGenerating(true);
       setError(null);
+      setHasCurrentAudio(false);
+      setNowPlaying(null);
+      setPlayingId(null);
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const params = buildParams(opts.input, opts.voice);
+      const params = buildParams(opts.input, opts.voice, settings.streamingMode);
       let wav: ArrayBuffer | null = null;
       let rate = 48000;
 
@@ -233,7 +487,7 @@ export default function App() {
         if (settings.streamingMode) {
           // 边生成边播：先按响应头里的采样率开流，再逐块喂给播放器
           await streamSpeech(
-            settings.baseUrl,
+            runtimeBaseUrl,
             params,
             {
               onMeta: (sr) => {
@@ -252,7 +506,7 @@ export default function App() {
           setSamples(s);
           setDuration(player.duration);
         } else {
-          const { data } = await createSpeech(settings.baseUrl, params, controller.signal);
+          const { data } = await createSpeech(runtimeBaseUrl, params, controller.signal);
           const decoded = parseWav(data);
           rate = decoded.sampleRate;
           wav = data;
@@ -262,6 +516,7 @@ export default function App() {
         }
 
         lastWavRef.current = wav;
+        setHasCurrentAudio(Boolean(wav));
 
         if (opts.saveHistoryEntry && wav) {
           const id = newId();
@@ -276,7 +531,9 @@ export default function App() {
             streaming: settings.streamingMode,
             controlInstruction: settings.controlInstruction.trim() || undefined,
             cfgValue: settings.cfgValue,
-            inferenceTimesteps: settings.inferenceTimesteps,
+            inferenceTimesteps: settings.streamingMode
+              ? settings.streamingSteps
+              : settings.inferenceTimesteps,
             seed: settings.seed,
           };
           setHistory((prev) => {
@@ -299,37 +556,46 @@ export default function App() {
         abortRef.current = null;
       }
     },
-    [generating, server?.online, settings, buildParams, player, showToast],
+    [generating, server?.online, settings, buildParams, player, showToast, runtimeBaseUrl, engineStatus?.state],
   );
 
   async function handleCancel() {
     abortRef.current?.abort();
     // 前端断连不会停止后端推理，显式通知服务端取消
-    await cancelSpeech(settings.baseUrl);
+    await cancelSpeech(runtimeBaseUrl);
   }
 
-  async function handleServerPlay() {
-    if (!server?.online) return;
-    try {
-      await playbackSpeech(settings.baseUrl, buildParams(text, settings.lastVoice));
-      showToast("已提交到服务端播放");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }
+
 
   // ── 音色 ─────────────────────────────────────────────────
   async function handlePreview(voice: string) {
     setPreviewing(voice);
+    setError(null);
     try {
+      if (settings.engine.backend === "mlx") {
+        let buf = await fetchVoicePreview(runtimeBaseUrl, voice);
+        if (!buf) buf = await generateVoicePreview(runtimeBaseUrl, voice);
+        const decoded = parseWav(buf);
+        player.play(decoded.samples, decoded.sampleRate);
+        setSamples(decoded.samples);
+        setDuration(decoded.duration);
+        setNowPlaying({
+          title: `试听 · ${voiceMeta(voice).display}`,
+          subtitle: "已缓存的试听音频",
+        });
+        setPlayingId(null);
+        return;
+      }
       await runGenerate({ input: PREVIEW_TEXT, voice, saveHistoryEntry: false });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPreviewing(null);
     }
   }
 
   async function handleCreateVoice(payload: { name: string; referencePath: string; promptText: string }) {
-    await createVoice(settings.baseUrl, {
+    await createVoice(runtimeBaseUrl, {
       voice_name: payload.name,
       reference_wav_path: payload.referencePath,
       prompt_text: payload.promptText || null,
@@ -342,7 +608,7 @@ export default function App() {
 
   async function handleDeleteVoice(name: string) {
     try {
-      await deleteVoice(settings.baseUrl, name);
+      await deleteVoice(runtimeBaseUrl, name);
       await refreshVoices();
       if (settings.lastVoice === name) {
         setSettings((s) => ({ ...s, lastVoice: voices?.system_voices[0] ?? "af_bella" }));
@@ -355,6 +621,11 @@ export default function App() {
 
   // ── 历史 ─────────────────────────────────────────────────
   async function handlePlayHistory(item: HistoryItem) {
+    if (playingId === item.id && player.isActive) {
+      if (player.isPaused) await player.resume();
+      else await player.pause();
+      return;
+    }
     const buf = await readPersistedAudio(item.id);
     if (!buf) {
       setError("这段音频的文件已丢失，可能已被清理。");
@@ -365,7 +636,11 @@ export default function App() {
     setSamples(decoded.samples);
     setDuration(decoded.duration);
     setPlayingId(item.id);
-    window.setTimeout(() => setPlayingId(null), 1200);
+    setPlayerPaused(false);
+    setNowPlaying({
+      title: item.text,
+      subtitle: `${voiceMeta(item.voice).display} · ${decoded.duration.toFixed(1)} 秒`,
+    });
   }
 
   async function handleExportHistory(item: HistoryItem) {
@@ -385,6 +660,11 @@ export default function App() {
   }
 
   async function handleDeleteHistory(item: HistoryItem) {
+    if (playingId === item.id) {
+      player.stop();
+      setPlayingId(null);
+      setNowPlaying(null);
+    }
     await removeAudio(item.id);
     setHistory((prev) => {
       const next = prev.filter((h) => h.id !== item.id);
@@ -394,6 +674,9 @@ export default function App() {
   }
 
   async function handleClearHistory() {
+    player.stop();
+    setPlayingId(null);
+    setNowPlaying(null);
     await clearAllAudio();
     setHistory([]);
     await saveHistory([]);
@@ -403,17 +686,49 @@ export default function App() {
   // ── 渲染 ─────────────────────────────────────────────────
   const patchSettings = (patch: Partial<Settings>) => setSettings((s) => ({ ...s, ...patch }));
 
+  const engineCard = (() => {
+    if (server?.online) {
+      return {
+        tone: generating ? "busy" : "online",
+        label: generating ? "正在合成…" : "语音引擎已连接",
+        detail: generating ? "正在实时生成音频" : engineStatus?.backend === "mlx" ? "MLX / Metal" : "CoreML / ANE",
+      };
+    }
+    if (engineBusy) {
+      return { tone: "busy", label: "正在启动引擎", detail: engineStatus?.message ?? "首次加载可能需要几十秒" };
+    }
+    if (engineStatus?.state === "need_model") {
+      return { tone: "offline", label: "尚未安装模型", detail: "下载模型后即可开始合成" };
+    }
+    if (engineStatus?.state === "error") {
+      return { tone: "offline", label: "引擎异常", detail: engineStatus.message };
+    }
+    return { tone: "offline", label: "引擎未启动", detail: "前往设置启动语音引擎" };
+  })();
+
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="sidebar-drag" data-tauri-drag-region />
+        <div className="sidebar-brand">
+          <div className="brand-mark"><IconWave size={18} /></div>
+          <div className="brand-copy">
+            <div className="brand-name">VoxStudio</div>
+            <div className="brand-sub">Local Voice Studio</div>
+          </div>
+        </div>
         <div className="sidebar-body">
+          <div className="nav-label">创作</div>
           <div className="nav-section">
             {NAV.slice(0, 2).map(({ key, label, Icon }) => (
               <div
                 key={key}
+                role="button"
+                tabIndex={0}
+                aria-current={view === key ? "page" : undefined}
                 className={`nav-item ${view === key ? "active" : ""}`}
                 onClick={() => setView(key)}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") setView(key); }}
               >
                 <Icon className="nav-icon" />
                 {label}
@@ -421,12 +736,17 @@ export default function App() {
             ))}
           </div>
 
+          <div className="nav-label">管理</div>
           <div className="nav-section">
             {NAV.slice(2).map(({ key, label, Icon }) => (
               <div
                 key={key}
+                role="button"
+                tabIndex={0}
+                aria-current={view === key ? "page" : undefined}
                 className={`nav-item ${view === key ? "active" : ""}`}
                 onClick={() => setView(key)}
+                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") setView(key); }}
               >
                 <Icon className="nav-icon" />
                 {label}
@@ -441,30 +761,23 @@ export default function App() {
         <div className="sidebar-footer">
           <div className="status-card">
             <div className="status-row">
-              <span className={`dot ${server?.online ? (generating ? "busy" : "online") : "offline"}`} />
-              {server?.online ? (generating ? "正在合成…" : "服务已连接") : "服务未连接"}
+              <span className={`dot ${engineCard.tone}`} />
+              {engineCard.label}
             </div>
-            <div className="status-detail">{server?.message ?? "正在检测…"}</div>
+            <div className="status-detail">{engineCard.detail}</div>
+            {engineStatus?.state === "need_model" && (
+              <button className="btn btn-primary" style={{ marginTop: 8, width: "100%" }} onClick={() => setSetupOpen(true)}>
+                安装模型
+              </button>
+            )}
           </div>
         </div>
       </aside>
 
       <main className="main">
-        <div className="titlebar" data-tauri-drag-region>
-          <span className="titlebar-title">
-            {NAV.find((n) => n.key === view)?.label ?? "VoxStudio"}
-          </span>
-          <div className="titlebar-actions">
-            {lastWavRef.current && !generating && (
-              <button className="btn btn-secondary" onClick={handleExportCurrent}>
-                <IconDownload size={14} />
-                导出当前
-              </button>
-            )}
-          </div>
-        </div>
+        <div className="titlebar" data-tauri-drag-region />
 
-        <div className="content">
+        <div className={`content ${view === "compose" ? "content-compose" : ""}`} key={view}>
           {error && (
             <div className="banner banner-error">
               <IconAlert size={15} />
@@ -483,8 +796,8 @@ export default function App() {
               settings={settings}
               onSettingsChange={patchSettings}
               generating={generating}
-              onGenerate={() =>
-                void runGenerate({ input: text, voice: settings.lastVoice, saveHistoryEntry: true })
+              onGenerate={(input) =>
+                void runGenerate({ input, voice: settings.lastVoice, saveHistoryEntry: true })
               }
               onCancel={() => void handleCancel()}
               player={player}
@@ -493,8 +806,13 @@ export default function App() {
               volume={settings.volume}
               onVolumeChange={(v) => patchSettings({ volume: v })}
               onSeek={(sec) => player.seek(sec)}
-              onServerPlay={() => void handleServerPlay()}
               onOpenVoices={() => setView("voices")}
+              recent={history}
+              onPlayRecent={(item) => void handlePlayHistory(item)}
+              onOpenHistory={() => setView("history")}
+              canDownload={hasCurrentAudio && !generating}
+              onDownload={() => void handleExportCurrent()}
+              onDownloadRecent={(item) => void handleExportHistory(item)}
             />
           )}
 
@@ -523,6 +841,7 @@ export default function App() {
               onDelete={(item) => void handleDeleteHistory(item)}
               onClear={() => void handleClearHistory()}
               playingId={playingId}
+              paused={playerPaused}
             />
           )}
 
@@ -530,16 +849,56 @@ export default function App() {
             <SettingsView
               settings={settings}
               onChange={patchSettings}
-              onTestConnection={() => void refreshServer()}
-              onStartServer={() => void handleStartServer()}
-              onStopServer={() => void handleStopServer()}
-              serverState={server}
-              serverBusy={serverBusy}
-              serverAction={serverAction}
+              engine={engineStatus}
+              engineBusy={engineBusy}
+              model={modelStatus}
+              models={models}
+              download={download}
+              onStart={() => void handleStartServer()}
+              onStop={() => void handleStopServer()}
+              onOpenLogs={() => void engine.openLog().catch(() => {})}
+              onChooseDir={() => void handleChooseModelDir()}
+              onVerify={() => void handleVerifyModel()}
+              onDelete={() => void handleDeleteModel()}
+              onStartDownload={() => void handleStartDownload()}
+              onCancelDownload={() => void handleCancelDownload()}
+              onOpenSetup={() => setSetupOpen(true)}
+              onSelectModel={(id) => void handleSelectModel(id)}
             />
           )}
         </div>
+
+        {view !== "compose" && nowPlaying && (
+          <NowPlayingBar
+            player={player}
+            title={nowPlaying.title}
+            subtitle={nowPlaying.subtitle}
+            onClose={() => {
+              player.stop();
+              setPlayingId(null);
+              setNowPlaying(null);
+            }}
+          />
+        )}
       </main>
+
+      {engineStatus && (engineStatus.state === "starting" || engineStatus.state === "loading") && (
+        <BootOverlay
+          message={engineStatus.message}
+          backend={engineStatus.backend}
+          onOpenLogs={() => void engine.openLog().catch(() => {})}
+        />
+      )}
+
+      <Onboarding
+        open={setupOpen && inTauri()}
+        settings={settings}
+        models={models}
+        system={systemInfo}
+        onSkip={handleOnboardingSkip}
+        onEndpointChange={(endpoint) => patchSettings({ model: { ...settings.model, downloadEndpoint: endpoint } })}
+        onComplete={handleOnboardingComplete}
+      />
 
       <CloneVoiceModal
         open={cloneOpen}
@@ -549,26 +908,7 @@ export default function App() {
       />
 
       {toast && (
-        <div
-          style={{
-            position: "fixed",
-            bottom: 22,
-            left: "50%",
-            transform: "translateX(-50%)",
-            background: "rgba(28,28,30,0.92)",
-            color: "#fff",
-            padding: "9px 18px",
-            borderRadius: 980,
-            fontSize: 12.5,
-            fontWeight: 500,
-            boxShadow: "0 6px 24px rgba(0,0,0,0.28)",
-            zIndex: 100,
-            display: "flex",
-            alignItems: "center",
-            gap: 7,
-            backdropFilter: "blur(12px)",
-          }}
-        >
+        <div className="toast" role="status" aria-live="polite" style={{ bottom: nowPlaying && view !== "compose" ? 92 : 22 }}>
           <IconCheck size={13} />
           {toast}
         </div>

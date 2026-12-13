@@ -13,6 +13,14 @@ src-tauri/gen/
 src-tauri/gen
 # keep Cargo.lock (this is a binary app, lockfile is pinned)
 
+# ── Bundled Python backend (built by scripts/backend/build_runtime.sh) ──
+src-tauri/backend/
+.build/
+
+# ── Python bytecode ────────────────────────────
+__pycache__/
+*.py[cod]
+
 # ── Logs ───────────────────────────────────────
 *.log
 npm-debug.log*

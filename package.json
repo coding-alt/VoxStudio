@@ -11,15 +11,12 @@
     "tsc": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "backend:build": "bash scripts/backend/build_runtime.sh",
+    "tauri:build:full": "npm run backend:build && tauri build"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.1.1",
-    "@tauri-apps/plugin-dialog": "^2.0.3",
-    "@tauri-apps/plugin-fs": "^2.0.3",
-    "@tauri-apps/plugin-opener": "^2.0.0",
-    "@tauri-apps/plugin-os": "^2.0.0",
-    "@tauri-apps/plugin-process": "^2.0.0",
+    "@tauri-apps/api": "2.11.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

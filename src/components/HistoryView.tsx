@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import type { HistoryItem } from "../lib/store";
 import { voiceMeta } from "./ComposeView";
-import { IconClock, IconPlay, IconDownload, IconTrash } from "./Icons";
+import { IconClock, IconPlay, IconPause, IconDownload, IconTrash } from "./Icons";
 
 interface Props {
   items: HistoryItem[];
@@ -9,6 +10,7 @@ interface Props {
   onDelete: (item: HistoryItem) => void;
   onClear: () => void;
   playingId: string | null;
+  paused: boolean;
 }
 
 function fmtDate(ts: number): string {
@@ -22,7 +24,16 @@ function fmtDate(ts: number): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
 }
 
-export function HistoryView({ items, onPlay, onExport, onDelete, onClear, playingId }: Props) {
+export function HistoryView({ items, onPlay, onExport, onDelete, onClear, playingId, paused }: Props) {
+  const PAGE_SIZE = 5;
+  const [page, setPage] = useState(0);
+  const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+
+  useEffect(() => {
+    setPage((p) => Math.min(p, pages - 1));
+  }, [pages]);
+
+  const pageItems = items.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
   return (
     <div>
       <div className="section-head">
@@ -52,11 +63,11 @@ export function HistoryView({ items, onPlay, onExport, onDelete, onClear, playin
           </div>
         </div>
       ) : (
-        items.map((item) => {
+        pageItems.map((item) => {
           const meta = voiceMeta(item.voice);
           const playing = playingId === item.id;
           return (
-            <div className="history-item" key={item.id}>
+            <div className={`history-item ${playing ? "playing" : ""}`} key={item.id}>
               <div
                 className="voice-avatar"
                 style={{ background: meta.color, width: 32, height: 32, flexShrink: 0 }}
@@ -82,8 +93,12 @@ export function HistoryView({ items, onPlay, onExport, onDelete, onClear, playin
               </div>
 
               <div className="history-actions">
-                <button className="btn btn-icon" onClick={() => onPlay(item)} title="播放">
-                  {playing ? <span className="spinner" style={{ width: 12, height: 12 }} /> : <IconPlay size={13} />}
+                <button
+                  className="btn btn-icon"
+                  onClick={() => onPlay(item)}
+                  title={playing ? (paused ? "继续播放" : "暂停") : "播放"}
+                >
+                  {playing && !paused ? <IconPause size={13} /> : <IconPlay size={13} />}
                 </button>
                 <button className="btn btn-icon" onClick={() => onExport(item)} title="导出为 wav">
                   <IconDownload size={14} />
@@ -95,6 +110,28 @@ export function HistoryView({ items, onPlay, onExport, onDelete, onClear, playin
             </div>
           );
         })
+      )}
+
+      {items.length > PAGE_SIZE && (
+        <div className="history-pager">
+          <button
+            className="btn btn-secondary"
+            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            disabled={page === 0}
+          >
+            上一页
+          </button>
+          <span>
+            第 {page + 1} / {pages} 页 · 共 {items.length} 条
+          </span>
+          <button
+            className="btn btn-secondary"
+            onClick={() => setPage((p) => Math.min(pages - 1, p + 1))}
+            disabled={page >= pages - 1}
+          >
+            下一页
+          </button>
+        </div>
       )}
     </div>
   );

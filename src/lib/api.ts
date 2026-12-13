@@ -12,8 +12,6 @@
  *   DELETE /v1/voices/{name}        → 删除自定义音色
  */
 
-export const DEFAULT_BASE_URL = "http://localhost:8000";
-
 export type ResponseFormat = "wav" | "pcm" | "mp3";
 
 export interface SpeechParams {
@@ -161,13 +159,26 @@ export async function streamSpeech(
 
   const reader = res.body.getReader();
   let total = 0;
+  let carry: Uint8Array | null = null;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (value && value.length) {
-      total += value.length;
-      handlers.onChunk(value, sampleRate);
+    if (!value || value.length === 0) continue;
+    total += value.length;
+
+    // TCP/HTTP 可能把一个 16-bit 采样切成两个网络 chunk。必须跨 chunk
+    // 保留半个采样，否则后续所有样本都会错位，听起来像电流声。
+    let buffer: Uint8Array;
+    if (carry && carry.length) {
+      buffer = new Uint8Array(carry.length + value.length);
+      buffer.set(carry, 0);
+      buffer.set(value, carry.length);
+    } else {
+      buffer = value;
     }
+    const even = buffer.length - (buffer.length % 2);
+    if (even > 0) handlers.onChunk(buffer.subarray(0, even), sampleRate);
+    carry = buffer.length % 2 ? buffer.slice(even) : null;
   }
   return { sampleRate, bytes: total };
 }
@@ -194,6 +205,30 @@ export async function cancelSpeech(baseUrl: string): Promise<void> {
   } catch {
     // 取消失败不影响前端状态，静默处理
   }
+}
+
+
+/** 读取后端预生成的试听音频（不存在返回 null） */
+export async function fetchVoicePreview(
+  baseUrl: string,
+  voice: string,
+): Promise<ArrayBuffer | null> {
+  const res = await fetch(endpoint(baseUrl, `/v1/voices/${encodeURIComponent(voice)}/preview`));
+  if (res.status === 404) return null;
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  return res.arrayBuffer();
+}
+
+/** 首次试听时生成并缓存，之后直接读文件 */
+export async function generateVoicePreview(
+  baseUrl: string,
+  voice: string,
+): Promise<ArrayBuffer> {
+  const res = await fetch(endpoint(baseUrl, `/v1/voices/${encodeURIComponent(voice)}/preview`), {
+    method: "POST",
+  });
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  return res.arrayBuffer();
 }
 
 export async function createVoice(baseUrl: string, params: CreateVoiceParams): Promise<unknown> {

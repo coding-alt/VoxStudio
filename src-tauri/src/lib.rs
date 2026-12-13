@@ -1,26 +1,14 @@
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use base64::Engine;
-use serde::Serialize;
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
-/// 后端服务的默认可执行文件位置（uv tool install 后的软链）
-const DEFAULT_SERVER_BIN: &str = "/Users/kavin/.local/bin/voxcpmane2-server";
-
-/// 后端进程句柄。只有由本应用拉起的服务才可被引擎关闭。
-pub struct BackendProcess(pub Mutex<Option<Child>>);
-
-#[derive(Debug, Clone, Serialize)]
-pub struct BackendStatus {
-    pub online: bool,
-    pub managed: bool,
-    pub message: String,
-}
+mod download;
+mod engine;
+mod model;
+mod settings;
 
 // ─────────────────────────────────────────────────────────────
 // 路径与存储
@@ -47,11 +35,6 @@ fn reference_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 #[tauri::command]
 fn storage_path(app: tauri::AppHandle) -> Result<String, String> {
     storage_dir(&app).map(|p| p.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-fn default_server_bin() -> String {
-    DEFAULT_SERVER_BIN.to_string()
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -107,7 +90,10 @@ fn delete_audio(app: tauri::AppHandle, id: String) -> Result<(), String> {
 #[tauri::command]
 fn clear_audio_dir(app: tauri::AppHandle) -> Result<(), String> {
     let dir = audio_dir(&app)?;
-    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+    for entry in std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
         if entry.path().is_file() {
             std::fs::remove_file(entry.path()).ok();
         }
@@ -117,7 +103,13 @@ fn clear_audio_dir(app: tauri::AppHandle) -> Result<(), String> {
 
 fn sanitize(id: &str) -> String {
     id.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -134,15 +126,24 @@ async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, String
     app.dialog()
         .file()
         .set_title("选择参考音频")
-        .add_filter("音频文件", &["wav", "mp3", "m4a", "flac", "aiff", "aif", "caf"])
+        .add_filter(
+            "音频文件",
+            &["wav", "mp3", "m4a", "flac", "aiff", "aif", "caf"],
+        )
         .pick_file(move |picked| {
-            let _ = tx.send(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())));
+            let _ = tx.send(
+                picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())),
+            );
         });
 
-    match rx.recv() {
+    let result = match rx.recv() {
         Ok(v) => Ok(v),
         Err(e) => Err(format!("对话框无响应: {}", e)),
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_focus();
     }
+    result
 }
 
 /// 把用户选中的参考音频复制到应用数据目录后再交给后端。
@@ -206,7 +207,11 @@ fn timestamp() -> u128 {
 
 /// 弹出系统保存面板，把音频写到用户指定位置
 #[tauri::command]
-async fn export_audio(app: tauri::AppHandle, default_name: String, data: String) -> Result<Option<String>, String> {
+async fn export_audio(
+    app: tauri::AppHandle,
+    default_name: String,
+    data: String,
+) -> Result<Option<String>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| e.to_string())?;
@@ -218,7 +223,9 @@ async fn export_audio(app: tauri::AppHandle, default_name: String, data: String)
         .set_file_name(&default_name)
         .add_filter("WAV 音频", &["wav"])
         .save_file(move |target| {
-            let _ = tx.send(target.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())));
+            let _ = tx.send(
+                target.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())),
+            );
         });
 
     match rx.recv() {
@@ -246,184 +253,223 @@ fn reveal_in_finder(path: String) -> Result<(), String> {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 后端服务生命周期
+// 引擎 / 模型（新）
 // ─────────────────────────────────────────────────────────────
 
-fn port_open(base_url: &str) -> bool {
-    let host_port = base_url
-        .replace("http://", "")
-        .replace("https://", "")
-        .trim_end_matches('/')
-        .to_string();
-    let addr = if host_port.contains(':') {
-        host_port
-    } else {
-        format!("{}:80", host_port)
-    };
-
-    // 关键：macOS 上 `localhost` 解析会优先返回 [::1]（IPv6），
-    // 但很多后端（Python Flask / 某些 Node 服务）只监听 IPv4 0.0.0.0，
-    // 单连一个地址失败就误判「端口未就绪」。这里遍历所有解析结果逐个尝试。
-    let addrs = match addr.to_socket_addrs() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-
-    for a in addrs {
-        if TcpStream::connect_timeout(&a, Duration::from_millis(700)).is_ok() {
-            return true;
-        }
-    }
-    false
+#[tauri::command]
+fn engine_bootstrap(app: tauri::AppHandle) -> Result<engine::EngineStatus, String> {
+    engine::bootstrap(&app)
 }
 
 #[tauri::command]
-fn backend_status(state: tauri::State<BackendProcess>, base_url: String) -> BackendStatus {
-    let managed = state.0.lock().map(|g| g.is_some()).unwrap_or(false);
-    if port_open(&base_url) {
-        BackendStatus {
-            online: true,
-            managed,
-            message: if managed { "已连接（由 VoxStudio 启动）".into() } else { "已连接（外部服务）".into() },
-        }
-    } else {
-        BackendStatus {
-            online: false,
-            managed: false,
-            message: "未连接".into(),
-        }
-    }
+fn engine_status(state: tauri::State<'_, engine::EngineState>) -> engine::EngineStatus {
+    engine::current(&state)
 }
 
-/// 启动后端：若端口已通则直接复用，否则拉起进程并轮询等待就绪
-///
-/// 等待就绪的轮询最长 180s（首次运行可能要下载模型），必须放到阻塞线程池执行：
-/// 同步命令跑在主线程上，一旦主线程被 sleep 占住，macOS 就会弹出系统风火轮，
-/// 给用户"程序卡死"的错觉，窗口内的 spinner 也跟着不动。
 #[tauri::command]
-async fn start_backend(
-    state: tauri::State<'_, BackendProcess>,
-    base_url: String,
-    bin: Option<String>,
-) -> Result<BackendStatus, String> {
-    if port_open(&base_url) {
-        let managed = state.0.lock().map(|g| g.is_some()).unwrap_or(false);
-        return Ok(BackendStatus {
-            online: true,
-            managed,
-            message: "服务已在运行，已直接连接".into(),
+fn engine_start(
+    app: tauri::AppHandle,
+    backend: Option<String>,
+    model_dir: Option<String>,
+    port: Option<u16>,
+) -> Result<engine::EngineStatus, String> {
+    engine::start(&app, backend, model_dir, port)
+}
+
+#[tauri::command]
+async fn engine_stop(app: tauri::AppHandle) -> Result<engine::EngineStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || engine::stop(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn engine_logs(state: tauri::State<'_, engine::EngineState>, lines: Option<usize>) -> Vec<String> {
+    engine::logs(&state, lines.unwrap_or(200))
+}
+
+#[tauri::command]
+fn engine_open_log(app: tauri::AppHandle) -> Result<(), String> {
+    engine::open_log(&app)
+}
+
+#[tauri::command]
+fn model_list(app: tauri::AppHandle) -> Vec<model::ModelSpec> {
+    model::load_specs(&app)
+}
+
+#[tauri::command]
+fn model_status(
+    app: tauri::AppHandle,
+    model_id: Option<String>,
+    dir: Option<String>,
+) -> Result<model::ModelStatus, String> {
+    let cfg = settings::load(&app);
+    let id = model_id.unwrap_or_else(|| cfg.model.id.clone());
+    let spec = model::find_spec(&app, &id).ok_or_else(|| format!("未知模型：{}", id))?;
+    let path = match dir.filter(|d| !d.trim().is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None if id == cfg.model.id && !cfg.model.dir.trim().is_empty() => {
+            PathBuf::from(cfg.model.dir.trim())
+        }
+        None => model::default_dir(&app, &spec),
+    };
+    Ok(model::status(&app, &spec, &path))
+}
+
+#[tauri::command]
+async fn model_choose_dir(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_title("选择模型存放目录")
+        .pick_folder(move |picked| {
+            let _ =
+                tx.send(picked.and_then(|p| p.as_path().map(|p| p.to_string_lossy().to_string())));
         });
+    let result = match rx.recv() {
+        Ok(v) => Ok(v),
+        Err(e) => Err(format!("对话框无响应: {}", e)),
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_focus();
     }
+    result
+}
 
-    let exe = resolve_server_bin(bin)?;
+#[tauri::command]
+fn model_start_download(
+    app: tauri::AppHandle,
+    model_id: String,
+    dir: Option<String>,
+    endpoint: Option<String>,
+) -> Result<download::DownloadSnapshot, String> {
+    download::start(&app, model_id, dir, endpoint)
+}
 
-    // GUI 应用的 PATH 很干净，补上常见的用户级目录
-    let home = std::env::var("HOME").unwrap_or_default();
-    let cur_path = std::env::var("PATH").unwrap_or_default();
-    let full_path = format!(
-        "{}/.local/bin:{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:{}",
-        home, home, cur_path
-    );
+#[tauri::command]
+async fn model_cancel_download(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || download::cancel(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
-    let child = Command::new(&exe)
-        .env("PATH", full_path)
-        .env("PYTHONUNBUFFERED", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动 {} 失败: {}", exe, e))?;
+#[tauri::command]
+fn model_download_status(app: tauri::AppHandle) -> download::DownloadSnapshot {
+    download::snapshot(&app)
+}
 
-    {
-        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-        *guard = Some(child);
+#[tauri::command]
+fn model_verify(
+    app: tauri::AppHandle,
+    model_id: Option<String>,
+    dir: Option<String>,
+) -> Result<model::ModelStatus, String> {
+    model_status(app, model_id, dir)
+}
+
+#[tauri::command]
+fn model_import(
+    app: tauri::AppHandle,
+    model_id: String,
+    dir: String,
+) -> Result<model::ModelStatus, String> {
+    let spec =
+        model::find_spec(&app, &model_id).ok_or_else(|| format!("未知模型：{}", model_id))?;
+    let path = PathBuf::from(&dir);
+    if !path.is_dir() {
+        return Err("目录不存在".into());
     }
+    let missing = model::missing_paths(&path, &spec);
+    if !missing.is_empty() {
+        return Err(format!("目录不完整，缺少：{}", missing.join("、")));
+    }
+    let marker = model::Marker {
+        model_id: spec.id.clone(),
+        repo_id: spec.repo_id.clone(),
+        revision: spec.revision.clone(),
+        endpoint: "local".into(),
+        installed_at: format!(
+            "{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        ),
+        file_count: spec.file_count,
+        total_bytes: spec.total_bytes,
+    };
+    model::write_marker(&path, &marker)?;
+    Ok(model::status(&app, &spec, &path))
+}
 
-    // 等待端口就绪（首次运行若需下载模型会更久，这里给足耐心）。
-    // MutexGuard 已在上面的作用域内释放，不会跨越 await。
-    let wait_url = base_url.clone();
-    let online = tauri::async_runtime::spawn_blocking(move || {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        while Instant::now() < deadline {
-            if port_open(&wait_url) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(400));
+#[tauri::command]
+async fn model_delete(
+    app: tauri::AppHandle,
+    model_id: String,
+    dir: Option<String>,
+) -> Result<model::ModelStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = settings::load(&app);
+        let spec =
+            model::find_spec(&app, &model_id).ok_or_else(|| format!("未知模型：{}", model_id))?;
+        let path = match dir.filter(|d| !d.trim().is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None if !cfg.model.dir.trim().is_empty() => PathBuf::from(cfg.model.dir.trim()),
+            None => model::default_dir(&app, &spec),
+        };
+        if model::read_marker(&path).is_none() {
+            return Err("不是 VoxStudio 模型目录，拒绝删除".into());
         }
-        false
+        for rel in &spec.required_paths {
+            let p = path.join(rel);
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        let _ = std::fs::remove_file(model::marker_path(&path));
+        let _ = std::fs::remove_dir_all(path.join(".cache/huggingface"));
+        Ok(model::status(&app, &spec, &path))
     })
     .await
-    .map_err(|e| format!("等待服务就绪时出错: {}", e))?;
-
-    Ok(if online {
-        BackendStatus {
-            online: true,
-            managed: true,
-            message: "服务已启动".into(),
-        }
-    } else {
-        BackendStatus {
-            online: false,
-            managed: true,
-            message: "进程已启动，但端口仍未就绪（可能正在下载模型）".into(),
-        }
-    })
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn stop_backend(state: tauri::State<'_, BackendProcess>) -> Result<String, String> {
-    // 先取出 child 再处理，避免 MutexGuard 跨越 await / 长时间持有锁
-    let child = {
-        let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-        guard.take()
-    };
-    if let Some(mut child) = child {
-        let pid = child.id();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(format!("已停止由 VoxStudio 启动的服务 (pid {})", pid));
-    }
-    // 兜底：尝试结束外部启动的服务进程
-    let out = Command::new("pkill")
-        .args(["-f", "voxcpmane2-server"])
-        .status();
-    match out {
-        Ok(s) if s.success() => Ok("已停止外部服务进程".into()),
-        _ => Ok("没有由 VoxStudio 启动的服务可停止；若外部终端仍在运行请手动结束".into()),
-    }
-}
-
-fn resolve_server_bin(bin: Option<String>) -> Result<String, String> {
-    let candidates: Vec<String> = match bin {
-        Some(b) if !b.trim().is_empty() => vec![b],
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_default();
-            vec![
-                DEFAULT_SERVER_BIN.to_string(),
-                format!("{}/.local/bin/voxcpmane2-server", home),
-                format!("{}/.cargo/bin/voxcpmane2-server", home),
-                "/opt/homebrew/bin/voxcpmane2-server".to_string(),
-                "/usr/local/bin/voxcpmane2-server".to_string(),
-            ]
-        }
-    };
-
-    for c in candidates {
-        if std::path::Path::new(&c).exists() {
-            return Ok(c);
-        }
-    }
-    // 最后尝试从 PATH 里找
-    if let Ok(out) = Command::new("which").arg("voxcpmane2-server").output() {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Ok(p);
-        }
-    }
-    Err(format!(
-        "找不到 voxcpmane2-server（已检查 {}）。请在「设置」中手动指定完整路径。",
-        DEFAULT_SERVER_BIN
-    ))
+fn system_info() -> serde_json::Value {
+    let mem = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map(|b| b / 1024 / 1024 / 1024)
+        .unwrap_or(0);
+    let macos = Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let chip = Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    serde_json::json!({
+        "arch": std::env::consts::ARCH,
+        "chip": chip,
+        "macos": macos,
+        "memoryGB": mem,
+        "appleSilicon": std::env::consts::ARCH == "aarch64",
+    })
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -432,14 +478,24 @@ fn resolve_server_bin(bin: Option<String>) -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_os::init())
-        .manage(BackendProcess(Mutex::new(None)))
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_focus();
+            }
+        }))
+        .manage(engine::EngineState::default())
+        .manage(download::DownloadState::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let _ = engine::bootstrap(&handle);
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             storage_path,
-            default_server_bin,
             read_json,
             write_json,
             save_audio,
@@ -451,10 +507,30 @@ pub fn run() {
             save_reference,
             export_audio,
             reveal_in_finder,
-            backend_status,
-            start_backend,
-            stop_backend,
+            engine_bootstrap,
+            engine_status,
+            engine_start,
+            engine_stop,
+            engine_logs,
+            engine_open_log,
+            model_list,
+            model_status,
+            model_choose_dir,
+            model_start_download,
+            model_cancel_download,
+            model_download_status,
+            model_verify,
+            model_import,
+            model_delete,
+            system_info,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("启动 VoxStudio 失败");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let _ = download::cancel(app_handle);
+            let _ = engine::stop(app_handle);
+        }
+    });
 }
