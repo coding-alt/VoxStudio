@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""生成 VoxStudio 应用图标：渐变圆角底 + 白色声波。纯标准库实现，无需 PIL。"""
+"""生成 VoxStudio 应用图标：渐变圆角底 + 白色声波。纯标准库实现，无需 PIL。
+
+遵循 macOS Big Sur 及以后的 App 图标网格：1024×1024 画布，实际内容区
+824×824 居中（四周各留白 100），这样在 Dock / Finder 中与系统其它应用
+的视觉大小一致。
+"""
 import zlib
 import struct
 import math
 import os
 
-SIZE = 1024
+CANVAS = 1024          # 最终 PNG 尺寸
+ART = 824              # macOS 内容区尺寸（约 80.5%）
+PAD = (CANVAS - ART) // 2  # 四周留白 100
+SCALE = ART / 1024.0   # 原设计坐标基于 1024，等比缩放到内容区
+
+SIZE = ART             # 内容缓冲尺寸
 
 
 def write_png(path, w, h, buf):
@@ -41,8 +51,8 @@ BOTTOM = (10, 132, 255)
 
 buf = bytearray(SIZE * SIZE * 4)
 
-# 圆角矩形背景（带 2x2 超采样抗锯齿）
-radius = 232.0
+# 圆角矩形背景（带 2x2 超采样抗锯齿）。圆角按内容区等比缩放。
+radius = 232.0 * SCALE
 for y in range(SIZE):
     for x in range(SIZE):
         r = g = b = 0
@@ -103,13 +113,13 @@ def draw_rounded_bar(cx, cy, w, h, rad, color):
             buf[i + 3] = min(255, int(buf[i + 3] + 255 * alpha * (buf[i + 3] / 255.0)))
 
 
-# 声波：五条竖条，中间最高，两侧递减
+# 声波：五条竖条，中间最高，两侧递减（几何随内容区等比缩放）
 bars = [0.34, 0.62, 1.0, 0.62, 0.34]
-bar_w = 62.0
-gap = 46.0
+bar_w = 62.0 * SCALE
+gap = 46.0 * SCALE
 total_w = len(bars) * bar_w + (len(bars) - 1) * gap
 start_x = (SIZE - total_w) / 2.0 + bar_w / 2.0
-max_h = 300.0
+max_h = 300.0 * SCALE
 center_y = SIZE / 2.0
 
 WHITE = (255, 255, 255)
@@ -118,8 +128,15 @@ for idx, ratio in enumerate(bars):
     cx = start_x + idx * (bar_w + gap)
     draw_rounded_bar(cx, center_y, bar_w, h, bar_w / 2.0, WHITE)
 
+# 把内容区居中贴到 1024 透明画布上
+canvas = bytearray(CANVAS * CANVAS * 4)
+for y in range(SIZE):
+    src = y * SIZE * 4
+    dst = ((y + PAD) * CANVAS + PAD) * 4
+    canvas[dst:dst + SIZE * 4] = buf[src:src + SIZE * 4]
+
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src-tauri", "icons", "icon.png")
 out = os.path.abspath(out)
 os.makedirs(os.path.dirname(out), exist_ok=True)
-write_png(out, SIZE, SIZE, buf)
+write_png(out, CANVAS, CANVAS, canvas)
 print("wrote", out)
